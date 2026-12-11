@@ -4,12 +4,9 @@
     "address": 0,
     "mapping": 0,
     "length": 1,
-    "value": [
-      0
-    ],
-    "default": [
-      0
-    ],
-    "label": ""
+    "value": 0,
+    "default": 0,
+    "label": "",
+    "data_type": "u16"
   }
 ]

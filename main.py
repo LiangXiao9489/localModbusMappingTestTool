@@ -19,6 +19,54 @@ CYAN = "#38bdf8"
 GREEN = "#34d399"
 RED = "#fb7185"
 LINE = "#243650"
+DATA_TYPES = ("u16", "i16", "u32", "i32")
+ALL_DATA_TYPES = DATA_TYPES + ("bool",)
+
+
+def type_length(kind, data_type, fallback=1):
+    if kind in ("保持寄存器", "输入寄存器") and data_type in DATA_TYPES:
+        return 2 if data_type in ("u32", "i32") else 1
+    return fallback
+
+
+def value_in_range(value, data_type):
+    limits = {
+        "u16": (0, 0xFFFF),
+        "i16": (-0x8000, 0x7FFF),
+        "u32": (0, 0xFFFFFFFF),
+        "i32": (-0x80000000, 0x7FFFFFFF),
+        "bool": (0, 1),
+    }
+    low, high = limits[data_type]
+    return isinstance(value, int) and low <= value <= high
+
+
+def words_to_integer(words, data_type="u16"):
+    value = 0
+    for word in words:
+        value = (value << 16) | (int(word) & 0xFFFF)
+    if data_type.startswith("i") and words:
+        bits = 16 * len(words)
+        if value & (1 << (bits - 1)):
+            value -= 1 << bits
+    return value
+
+
+def integer_to_words(value, length, data_type="u16"):
+    modulo = 1 << (16 * length)
+    value = int(value) % modulo
+    return [
+        (value >> (16 * (length - index - 1))) & 0xFFFF
+        for index in range(length)
+    ]
+
+
+def display_value(value, data_type="u16"):
+    if isinstance(value, list):
+        if any(str(word).strip() == "-" for word in value):
+            return "-"
+        return words_to_integer(value, data_type)
+    return value
 
 
 def crc16(data):
@@ -50,41 +98,52 @@ class Device:
     def reset_values(self):
         with self.lock:
             for item in self.items:
-                item["value"] = (
-                    list(item.get("default", 0))
-                    if isinstance(item.get("default", 0), list)
-                    else item.get("default", 0)
-                )
+                item["value"] = item.get("default", 0)
 
     def find(self, kind, address):
         return next(
-            (x for x in self.items if x["kind"] == kind and x["address"] == address),
+            (
+                x
+                for x in self.items
+                if x["kind"] == kind
+                and x.get("address") is not None
+                and x["address"] == address
+            ),
             None,
         )
 
     def value_at(self, kind, address):
         for item in self.items:
-            if item["kind"] == kind and item["address"] <= address < item[
+            if item.get("address") is not None and item["kind"] == kind and item["address"] <= address < item[
                 "address"
             ] + int(item.get("length", 1)):
                 value = item.get("value", 0)
-                return (
-                    value[address - item["address"]]
-                    if isinstance(value, list)
-                    else value
+                if isinstance(value, list):
+                    return value[address - item["address"]]
+                words = integer_to_words(
+                    value, int(item.get("length", 1)), item.get("data_type", "u16")
                 )
+                return words[address - item["address"]]
         return 0
 
     def set_value_at(self, kind, address, value):
         for item in self.items:
-            if item["kind"] == kind and item["address"] <= address < item[
+            if item.get("address") is not None and item["kind"] == kind and item["address"] <= address < item[
                 "address"
             ] + int(item.get("length", 1)):
                 offset = address - item["address"]
                 if isinstance(item.get("value"), list):
                     item["value"][offset] = value
                 else:
-                    item["value"] = value
+                    words = integer_to_words(
+                        item.get("value", 0),
+                        int(item.get("length", 1)),
+                        item.get("data_type", "u16"),
+                    )
+                    words[offset] = int(value) & 0xFFFF
+                    item["value"] = words_to_integer(
+                        words, item.get("data_type", "u16")
+                    )
                 return
 
     def matched_items(self, kind, start, qty):
@@ -92,10 +151,23 @@ class Device:
         return [
             x
             for x in self.items
-            if x["kind"] == kind
+            if x.get("address") is not None
+            and x["kind"] == kind
             and x["address"] < end
             and x["address"] + int(x.get("length", 1)) > start
         ]
+
+    def has_range(self, kind, start, qty):
+        """判断请求范围内的每一个地址是否都由已配置寄存器覆盖。"""
+        for address in range(start, start + qty):
+            if not any(
+                item.get("address") is not None
+                and item["kind"] == kind
+                and item["address"] <= address < item["address"] + int(item.get("length", 1))
+                for item in self.items
+            ):
+                return False
+        return True
 
     def read_bits(self, kind, start, qty):
         with self.lock:
@@ -174,6 +246,8 @@ class Device:
                 kind = {1: "线圈", 2: "离散输入", 3: "保持寄存器", 4: "输入寄存器"}[fn]
                 if not 1 <= qty <= (2000 if fn < 3 else 125):
                     raise ValueError()
+                if not self.has_range(kind, start, qty):
+                    raise ValueError("非法数据地址")
                 if fn < 3:
                     vals = self.read_bits(kind, start, qty)
                     out = bytearray((qty + 7) // 8)
@@ -200,7 +274,8 @@ class Device:
             if fn in (5, 6):
                 addr, val = struct.unpack(">HH", f[2:6])
                 kind = "线圈" if fn == 5 else "保持寄存器"
-                item = self.find(kind, addr)
+                if not self.has_range(kind, addr, 1):
+                    raise ValueError("非法数据地址")
                 if fn == 5 and val not in (0x0000, 0xFF00):
                     raise ValueError()
                 self.set_value_at(
@@ -226,6 +301,8 @@ class Device:
                         or len(payload) != byte_count
                     ):
                         raise ValueError()
+                    if not self.has_range("线圈", addr, qty):
+                        raise ValueError("非法数据地址")
                     for i in range(qty):
                         self.set_value_at(
                             "线圈", addr + i, (payload[i // 8] >> (i % 8)) & 1
@@ -237,6 +314,8 @@ class Device:
                         or len(payload) != byte_count
                     ):
                         raise ValueError()
+                    if not self.has_range("保持寄存器", addr, qty):
+                        raise ValueError("非法数据地址")
                     for i in range(qty):
                         self.set_value_at(
                             "保持寄存器",
@@ -424,6 +503,7 @@ class App(tk.Tk):
             "number",
             "label",
             "type",
+            "data_type",
             "addr",
             "mapping",
             "length",
@@ -439,6 +519,7 @@ class App(tk.Tk):
                     "编号",
                     "标签",
                     "类型",
+                    "数据类型",
                     "地址",
                     "映射地址",
                     "寄存器长度",
@@ -449,7 +530,7 @@ class App(tk.Tk):
         ]
         [
             self.tree.column(c, width=w, anchor="center")
-            for c, w in zip(cols, [70, 150, 110, 85, 100, 100, 110, 110])
+            for c, w in zip(cols, [70, 150, 110, 80, 85, 100, 100, 110, 110])
         ]
         self.tree.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         right = ttk.Frame(body, style="Card.TFrame", width=500)
@@ -500,23 +581,41 @@ class App(tk.Tk):
         ttk.Label(
             frame, text="寄存器列表（双击一行可编辑）", style="Title.TLabel"
         ).pack(anchor="w", pady=(0, 12))
-        cols = ("number", "label", "type", "address", "mapping", "length", "default")
+        cols = (
+            "number",
+            "label",
+            "type",
+            "data_type",
+            "address",
+            "mapping",
+            "length",
+            "default",
+        )
         tree = ttk.Treeview(frame, columns=cols, show="headings", height=15)
         [
             tree.heading(c, text=t)
             for c, t in zip(
                 cols,
-                ["编号", "标签", "类型", "地址", "映射地址", "寄存器长度", "默认值"],
+                [
+                    "编号",
+                    "标签",
+                    "类型",
+                    "数据类型",
+                    "地址",
+                    "映射地址",
+                    "寄存器长度",
+                    "默认值",
+                ],
             )
         ]
         [
             tree.column(c, width=w, anchor="center")
-            for c, w in zip(cols, [70, 180, 150, 120, 120, 120, 140])
+            for c, w in zip(cols, [70, 160, 130, 80, 120, 120, 110, 150])
         ]
         tree.pack(fill="both", expand=True)
         items = sorted(
             initial_items if initial_items is not None else self.dev.snapshot(),
-            key=lambda z: (z["kind"], z["address"]),
+            key=lambda z: (z["kind"], z.get("address") is None, z.get("address") or 0),
         )
         [
             tree.insert(
@@ -526,14 +625,11 @@ class App(tk.Tk):
                     i,
                     x.get("label", ""),
                     x["kind"],
-                    x["address"],
-                    x.get("mapping", x["address"]),
+                    x.get("data_type", "u16"),
+                    x.get("address") if x.get("address") is not None else "-",
+                    x.get("mapping") if x.get("mapping") not in (None, "") else "-",
                     x.get("length", 1),
-                    (
-                        ",".join(map(str, x["default"]))
-                        if isinstance(x.get("default"), list)
-                        else x["default"]
-                    ),
+                    display_value(x.get("default", 0), x.get("data_type", "u16")),
                 ),
             )
             for i, x in enumerate(items, 1)
@@ -547,20 +643,20 @@ class App(tk.Tk):
             old = list(tree.item(iid, "values"))
             ew = tk.Toplevel(win)
             ew.title("编辑寄存器")
-            ew.geometry("620x230")
+            ew.geometry("720x230")
             ew.configure(bg=BG)
             ew.transient(win)
             ew.grab_set()
             ef = ttk.Frame(ew)
             ef.pack(fill="both", expand=True, padx=16, pady=16)
-            ev = [tk.StringVar(value=str(old[i])) for i in range(1, 7)]
+            ev = [tk.StringVar(value=str(old[i])) for i in range(1, 8)]
             labels = [
                 "标签",
                 "类型",
+                "数据类型",
                 "地址",
                 "映射地址",
-                "寄存器长度",
-                "默认值（逗号分隔）",
+                "默认值（大整数）",
             ]
             widgets = []
             for i, name in enumerate(labels):
@@ -568,43 +664,65 @@ class App(tk.Tk):
                     row=0, column=i, padx=3, sticky="w"
                 )
             widgets.append(ttk.Entry(ef, textvariable=ev[0], width=16))
-            widgets.append(
-                ttk.Combobox(
-                    ef,
-                    textvariable=ev[1],
-                    values=["线圈", "离散输入", "保持寄存器", "输入寄存器"],
-                    state="readonly",
-                    width=14,
-                )
+            kind_box = ttk.Combobox(
+                ef,
+                textvariable=ev[1],
+                values=["线圈", "离散输入", "保持寄存器", "输入寄存器"],
+                state="readonly",
+                width=14,
             )
+            widgets.append(kind_box)
+            data_type_box = ttk.Combobox(
+                ef, textvariable=ev[2], values=DATA_TYPES, state="readonly", width=9
+            )
+            widgets.append(data_type_box)
+
+            def sync_edit_data_type(*args):
+                if ev[1].get() in ("线圈", "离散输入"):
+                    ev[2].set("bool")
+                    data_type_box.configure(values=("bool",), state="disabled")
+                else:
+                    if ev[2].get() == "bool":
+                        ev[2].set("u16")
+                    data_type_box.configure(values=DATA_TYPES, state="readonly")
+
+            ev[1].trace_add("write", sync_edit_data_type)
+            sync_edit_data_type()
             widgets += [
-                ttk.Entry(ef, textvariable=ev[2], width=12),
                 ttk.Entry(ef, textvariable=ev[3], width=12),
                 ttk.Entry(ef, textvariable=ev[4], width=12),
-                ttk.Entry(ef, textvariable=ev[5], width=18),
+                ttk.Entry(ef, textvariable=ev[6], width=18),
             ]
             for i, w in enumerate(widgets):
                 w.grid(row=1, column=i, padx=3, sticky="w")
 
             def apply_edit():
                 try:
-                    text, k, a, m, l, v = (
+                    text, k, data_type, a, m = (
                         ev[0].get(),
                         ev[1].get(),
-                        int(ev[2].get()),
-                        int(ev[3].get()),
-                        int(ev[4].get()),
-                        [int(x.strip()) for x in ev[5].get().split(",")],
+                        ev[2].get(),
+                        (None if ev[3].get().strip() == "-" else int(ev[3].get())),
+                        (None if ev[4].get().strip() == "-" else int(ev[4].get())),
                     )
+                    l = type_length(k, data_type, 1)
+                    raw_value = ev[6].get().strip()
+                    v = "-" if raw_value == "-" and a is None else int(raw_value)
                     assert (
                         len(text) <= 32
                         and text.isascii()
                         and (not text or text.isalnum())
-                        and 0 <= a <= 65535
-                        and 0 <= m <= 65535
+                        and (
+                            (k in ("线圈", "离散输入") and data_type == "bool")
+                            or (k not in ("线圈", "离散输入") and data_type in DATA_TYPES)
+                        )
+                        and (a is None or 0 <= a <= 65535)
+                        and (m is None or 0 <= m <= 65535)
                         and 1 <= l <= 1968
-                        and len(v) == l
-                        and all(0 <= x <= 65535 for x in v)
+                        and (
+                            (a is None and v == "-")
+                            or value_in_range(v, data_type)
+                        )
                     )
                 except:
                     messagebox.showerror(
@@ -613,7 +731,19 @@ class App(tk.Tk):
                         parent=ew,
                     )
                     return
-                tree.item(iid, values=(old[0], text, k, a, m, l, ",".join(map(str, v))))
+                tree.item(
+                    iid,
+                    values=(
+                        old[0],
+                        text,
+                        k,
+                        data_type,
+                        "-" if a is None else a,
+                        "-" if m is None else m,
+                        l,
+                        v,
+                    ),
+                )
                 ew.destroy()
 
             ttk.Button(
@@ -624,9 +754,9 @@ class App(tk.Tk):
         form = ttk.Frame(frame)
         form.pack(fill="x", pady=12)
         kind = tk.StringVar(value="保持寄存器")
+        data_type = tk.StringVar(value="u16")
         addr = tk.StringVar(value="0")
         mapping = tk.StringVar(value="0")
-        length = tk.StringVar(value="1")
         val = tk.StringVar(value="0")
         label = tk.StringVar(value="")
         ttk.Label(form, text="类型", style="Muted.TLabel").pack(
@@ -646,35 +776,53 @@ class App(tk.Tk):
         ttk.Label(fields, text="类型", style="Muted.TLabel").grid(
             row=0, column=0, padx=3, sticky="w"
         )
-        ttk.Label(fields, text="地址（0-65535）", style="Muted.TLabel").grid(
+        ttk.Label(fields, text="数据类型", style="Muted.TLabel").grid(
             row=0, column=1, padx=3, sticky="w"
         )
-        ttk.Label(fields, text="映射地址（0-65535）", style="Muted.TLabel").grid(
+        ttk.Label(fields, text="地址（0-65535 或 -）", style="Muted.TLabel").grid(
             row=0, column=2, padx=3, sticky="w"
         )
-        ttk.Label(fields, text="寄存器长度（默认1）", style="Muted.TLabel").grid(
+        ttk.Label(fields, text="映射地址（0-65535 或 -）", style="Muted.TLabel").grid(
             row=0, column=3, padx=3, sticky="w"
         )
-        ttk.Label(fields, text="默认值（逗号分隔）", style="Muted.TLabel").grid(
+        ttk.Label(fields, text="默认值（大整数）", style="Muted.TLabel").grid(
             row=0, column=4, padx=3, sticky="w"
         )
         ttk.Label(
             fields, text="寄存器标签（英文和数字，最多32字符）", style="Muted.TLabel"
         ).grid(row=0, column=5, padx=3, sticky="w")
-        ttk.Combobox(
+        kind_box = ttk.Combobox(
             fields,
             textvariable=kind,
             values=["线圈", "离散输入", "保持寄存器", "输入寄存器"],
             state="readonly",
             width=14,
-        ).grid(row=1, column=0, padx=3, sticky="w")
-        ttk.Entry(fields, textvariable=addr, width=12).grid(
-            row=1, column=1, padx=3, sticky="w"
         )
-        ttk.Entry(fields, textvariable=mapping, width=14).grid(
+        kind_box.grid(row=1, column=0, padx=3, sticky="w")
+        data_type_box = ttk.Combobox(
+            fields,
+            textvariable=data_type,
+            values=DATA_TYPES,
+            state="readonly",
+            width=9,
+        )
+        data_type_box.grid(row=1, column=1, padx=3, sticky="w")
+
+        def sync_add_data_type(*args):
+            if kind.get() in ("线圈", "离散输入"):
+                data_type.set("bool")
+                data_type_box.configure(values=("bool",), state="disabled")
+            else:
+                if data_type.get() == "bool":
+                    data_type.set("u16")
+                data_type_box.configure(values=DATA_TYPES, state="readonly")
+
+        kind.trace_add("write", sync_add_data_type)
+        sync_add_data_type()
+        ttk.Entry(fields, textvariable=addr, width=12).grid(
             row=1, column=2, padx=3, sticky="w"
         )
-        ttk.Entry(fields, textvariable=length, width=14).grid(
+        ttk.Entry(fields, textvariable=mapping, width=14).grid(
             row=1, column=3, padx=3, sticky="w"
         )
         ttk.Entry(fields, textvariable=val, width=14).grid(
@@ -715,28 +863,45 @@ class App(tk.Tk):
                 )
                 return
             try:
-                a = int(addr.get())
-                m = int(mapping.get())
-                l = int(length.get())
-                raw = [int(x.strip()) for x in val.get().split(",")]
+                a = None if addr.get().strip() == "-" else int(addr.get())
+                m = None if mapping.get().strip() == "-" else int(mapping.get())
+                l = type_length(kind.get(), data_type.get(), 1)
+                raw = val.get().strip()
+                raw = "-" if raw == "-" and a is None else int(raw)
                 assert (
-                    0 <= a <= 65535
-                    and 0 <= m <= 65535
+                    (
+                        (kind.get() in ("线圈", "离散输入") and data_type.get() == "bool")
+                        or (kind.get() not in ("线圈", "离散输入") and data_type.get() in DATA_TYPES)
+                    )
+                    and
+                    (a is None or 0 <= a <= 65535)
+                    and (m is None or 0 <= m <= 65535)
                     and 1 <= l <= 1968
-                    and len(raw) == l
-                    and all(0 <= x <= 65535 for x in raw)
+                    and (
+                        (a is None and raw == "-")
+                        or value_in_range(raw, data_type.get())
+                    )
                 )
             except:
                 messagebox.showerror(
                     "参数错误",
-                    "地址、映射地址、长度和值必须有效；默认值数量必须等于寄存器长度，每个值范围为0-65535。",
+                    "地址和映射地址请输入0-65535或-；默认值请输入数值，或在原地址为-时输入-；默认值数量必须等于寄存器长度。",
                     parent=win,
                 )
                 return
             tree.insert(
                 "",
                 "end",
-                values=("", text, kind.get(), a, m, l, ",".join(map(str, raw))),
+                    values=(
+                    "",
+                    text,
+                    kind.get(),
+                    data_type.get(),
+                        "-" if a is None else a,
+                    "-" if m is None else m,
+                    l,
+                    raw,
+                ),
             )
             renumber()
 
@@ -751,43 +916,91 @@ class App(tk.Tk):
         def save():
             out = []
             seen = set()
-            for iid in tree.get_children():
-                number, text, k, a, m, l, v = tree.item(iid)["values"]
-                key = (k, int(a))
-                if key in seen:
-                    messagebox.showerror(
-                        "重复地址", "同一类型下地址不能重复", parent=win
-                    )
-                    return
+            table_name = (
+                os.path.splitext(os.path.basename(table_path_holder[0]))[0]
+                if table_path_holder[0]
+                else "当前点表"
+            )
+            for row_number, iid in enumerate(tree.get_children(), 1):
+                number, text, k, data_type, a, m, l, v = tree.item(iid)["values"]
+                context = (
+                    f"点表：{table_name}\n"
+                    f"寄存器编号：{row_number}\n"
+                    f"标签：{text or '(空)'}\n"
+                    f"类型：{k}\n"
+                    f"数据类型：{data_type}\n"
+                    f"原地址：{a}\n"
+                    f"映射地址：{m}\n"
+                    f"寄存器长度：{l}\n"
+                    f"默认值：{v}"
+                )
                 if len(str(text)) > 32 or (
                     str(text) and (not str(text).isalnum() or not str(text).isascii())
                 ):
                     messagebox.showerror(
                         "标签输入错误",
-                        "寄存器标签只能使用英文和数字，长度不能超过32个字符。",
+                        context + "\n\n问题：寄存器标签只能使用英文和数字，长度不能超过32个字符。",
                         parent=win,
                     )
                     return
                 try:
-                    defaults = [int(x.strip()) for x in str(v).split(",")]
-                    assert len(defaults) == int(l) and all(
-                        0 <= x <= 65535 for x in defaults
+                    parsed_address = (
+                        None if str(a).strip() in ("", "-", "None") else int(a)
                     )
-                except:
+                    parsed_mapping = (
+                        None if str(m).strip() in ("", "-", "None") else int(m)
+                    )
+                    parsed_length = type_length(k, data_type, int(l))
+                    raw_defaults = str(v).strip()
+                    defaults = (
+                        "-"
+                        if parsed_address is None and raw_defaults == "-"
+                        else int(raw_defaults)
+                    )
+                    expected_type_ok = (
+                        (k in ("线圈", "离散输入") and data_type == "bool")
+                        or (k not in ("线圈", "离散输入") and data_type in DATA_TYPES)
+                    )
+                    if not expected_type_ok:
+                        raise ValueError(f"数据类型无效：{data_type}")
+                    if parsed_address is not None and not 0 <= parsed_address <= 65535:
+                        raise ValueError("原地址必须是0-65535或-")
+                    if parsed_mapping is not None and not 0 <= parsed_mapping <= 65535:
+                        raise ValueError("映射地址必须是0-65535或-")
+                    if not 1 <= parsed_length <= 1968:
+                        raise ValueError("寄存器长度必须是1-1968")
+                    if not (
+                        (parsed_address is None and defaults == "-")
+                        or value_in_range(defaults, data_type)
+                    ):
+                        raise ValueError(
+                            "默认值必须是整数（范围-32768到65535）；只有原地址为-时才允许填写-"
+                        )
+                except Exception as error:
                     messagebox.showerror(
-                        "默认值错误",
-                        "默认值数量必须等于寄存器长度，每个值范围为0-65535。",
+                        "寄存器配置错误",
+                        context + f"\n\n问题：{error}",
                         parent=win,
                     )
                     return
-                seen.add(key)
+                key = (k, parsed_address)
+                if parsed_address is not None and key in seen:
+                    messagebox.showerror(
+                        "重复地址",
+                        context + "\n\n问题：同一类型下原地址不能重复。",
+                        parent=win,
+                    )
+                    return
+                if parsed_address is not None:
+                    seen.add(key)
                 out.append(
                     {
                         "kind": k,
-                        "address": int(a),
-                        "mapping": int(m),
-                        "length": int(l),
-                        "value": defaults.copy(),
+                        "data_type": data_type,
+                        "address": parsed_address,
+                        "mapping": parsed_mapping,
+                        "length": parsed_length,
+                        "value": defaults,
                         "default": defaults,
                         "label": str(text),
                     }
@@ -845,7 +1058,10 @@ class App(tk.Tk):
         for i in self.tree.get_children():
             self.tree.delete(i)
         for number, x in enumerate(
-            sorted(self.dev.snapshot(), key=lambda z: (z["kind"], z["address"])), 1
+            sorted(
+                self.dev.snapshot(),
+                key=lambda z: (z["kind"], z.get("address") is None, z.get("address") or 0),
+            ),
         ):
             self.tree.insert(
                 "",
@@ -854,18 +1070,15 @@ class App(tk.Tk):
                     number,
                     x.get("label", ""),
                     x["kind"],
-                    x["address"],
-                    x.get("mapping", x["address"]),
+                    x.get("data_type", "u16"),
+                    x.get("address") if x.get("address") is not None else "-",
+                    x.get("mapping") if x.get("mapping") not in (None, "") else "-",
                     x.get("length", 1),
                     (
-                        ",".join(map(str, x["value"]))
-                        if isinstance(x.get("value"), list)
-                        else x["value"]
+                        display_value(x.get("value", 0), x.get("data_type", "u16"))
                     ),
                     (
-                        ",".join(map(str, x["default"]))
-                        if isinstance(x.get("default"), list)
-                        else x["default"]
+                        display_value(x.get("default", 0), x.get("data_type", "u16"))
                     ),
                 ),
             )
@@ -886,6 +1099,18 @@ class App(tk.Tk):
                     json.dump(data, f, ensure_ascii=False, indent=2)
             except Exception:
                 pass
+        for name in os.listdir(self.tables_dir):
+            if not name.lower().endswith(".json"):
+                continue
+            path = os.path.join(self.tables_dir, name)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                normalized = self.normalize_items(data)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(normalized, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
 
     def table_files(self):
         return sorted(
@@ -899,12 +1124,50 @@ class App(tk.Tk):
     def normalize_items(self, items):
         for x in items:
             x.setdefault("label", "")
+            x.setdefault("data_type", "u16")
+            if x["kind"] in ("线圈", "离散输入"):
+                x["data_type"] = "bool"
+            elif x["data_type"] not in DATA_TYPES:
+                x["data_type"] = "u16"
+            if x.get("mapping") == "-":
+                x["mapping"] = None
             x.setdefault("mapping", x.get("address", 0))
-            x.setdefault("length", 1)
-            if not isinstance(x.get("default"), list):
-                x["default"] = [x.get("default", 0)] * int(x["length"])
-            if not isinstance(x.get("value"), list):
-                x["value"] = [x.get("value", x["default"][0])] * int(x["length"])
+            x["length"] = type_length(
+                x["kind"], x["data_type"], int(x.get("length", 1))
+            )
+            length = int(x["length"])
+            if x["kind"] in ("线圈", "离散输入"):
+                if not isinstance(x.get("default"), list):
+                    x["default"] = [x.get("default", 0)] * length
+                if not isinstance(x.get("value"), list):
+                    x["value"] = [x.get("value", x["default"][0])] * length
+                continue
+            old_default = x.get("default", 0)
+            old_value = x.get("value", old_default)
+            if old_default is None:
+                old_default = "-" if x.get("address") is None else 0
+            if old_value is None:
+                old_value = "-" if x.get("address") is None else old_default
+            if isinstance(old_default, list):
+                x["default"] = (
+                    "-"
+                    if any(str(word).strip() == "-" for word in old_default)
+                    else words_to_integer(old_default, x["data_type"])
+                )
+            else:
+                x["default"] = (
+                    "-" if str(old_default).strip() == "-" else int(old_default)
+                )
+            if isinstance(old_value, list):
+                x["value"] = (
+                    "-"
+                    if any(str(word).strip() == "-" for word in old_value)
+                    else words_to_integer(old_value, x["data_type"])
+                )
+            else:
+                x["value"] = (
+                    "-" if str(old_value).strip() == "-" else int(old_value)
+                )
         return items
 
     def select_table(self):
@@ -1298,7 +1561,7 @@ class App(tk.Tk):
             return bytes([slave, function]) + struct.pack(">HH", address, quantity)
 
         def make_write(slave, function, address, value):
-            return bytes([slave, function]) + struct.pack(">HH", address, value)
+            return bytes([slave, function]) + struct.pack(">HH", address, value & 0xFFFF)
 
         def make_multi_write(slave, function, address, values, bits=False):
             quantity = len(values)
@@ -1339,7 +1602,12 @@ class App(tk.Tk):
                     k: [op for op, v in option_vars[k].items() if v.get()]
                     for k in option_defs
                 }
-                candidates = [x for x in items if selected_ops.get(x["kind"])]
+                candidates = [
+                    x
+                    for x in items
+                    if selected_ops.get(x["kind"])
+                    and x.get("mapping") not in (None, "-")
+                ]
                 if not candidates:
                     raise RuntimeError("没有勾选任何可用的测试项目")
                 for n in range(1, count + 1):
@@ -1358,8 +1626,12 @@ class App(tk.Tk):
                     if operation in ("连续读", "连续写"):
                         group = [item]
                         next_addr = address + length
+                        mapped_items = [
+                            x for x in items if x.get("mapping") not in (None, "-")
+                        ]
                         for candidate in sorted(
-                            items, key=lambda x: int(x.get("mapping", x["address"]))
+                            mapped_items,
+                            key=lambda x: int(x.get("mapping", x["address"])),
                         ):
                             caddr = int(candidate.get("mapping", candidate["address"]))
                             clen = int(candidate.get("length", 1))
@@ -1381,10 +1653,16 @@ class App(tk.Tk):
 
                             def flatten_value(x, key):
                                 value = x.get(key, 0)
+                                if value == "-":
+                                    return ["-"] * int(x.get("length", 1))
                                 return (
                                     value
                                     if isinstance(value, list)
-                                    else [value] * int(x.get("length", 1))
+                                    else integer_to_words(
+                                        value,
+                                        int(x.get("length", 1)),
+                                        x.get("data_type", "u16"),
+                                    )
                                 )
 
                             item["value"] = [
@@ -1436,8 +1714,19 @@ class App(tk.Tk):
                         )
                     else:
                         base = item.get("value", item.get("default", 0))
-                        base_values = base if isinstance(base, list) else [int(base)]
-                        expected = (base_values + [0] * length)[:length]
+                        if isinstance(base, list):
+                            expected = (
+                                ["-"] * length
+                                if any(str(value).strip() == "-" for value in base)
+                                else [int(value) & 0xFFFF for value in base[:length]]
+                            )
+                            expected += [0] * (length - len(expected))
+                        elif base == "-":
+                            expected = ["-"] * length
+                        else:
+                            expected = integer_to_words(
+                                base, length, item.get("data_type", "u16")
+                            )
                         frame = make_read(slave, fn, address, length)
                     full_frame = frame + crc16(frame)
                     response = send_frame(ser, frame, fn, length)
@@ -1468,11 +1757,22 @@ class App(tk.Tk):
                                 for i in range(length)
                             ]
                         else:
-                            actual = [
-                                struct.unpack(">H", response[3 + i * 2 : 5 + i * 2])[0]
-                                for i in range(length)
-                            ]
-                    passed = valid and actual == expected
+                            actual = []
+                            for i in range(length):
+                                raw_value = struct.unpack(
+                                    ">H", response[3 + i * 2 : 5 + i * 2]
+                                )[0]
+                                expected_value = expected[i]
+                                actual.append(
+                                    raw_value - 0x10000
+                                    if isinstance(expected_value, int)
+                                    and expected_value < 0
+                                    and raw_value >= 0x8000
+                                    else raw_value
+                                )
+                    # 默认值为“-”表示虚拟值，由网关计算；此时只校验响应帧是否合法。
+                    unknown_expected = any(value == "-" for value in expected) if isinstance(expected, list) else expected == "-"
+                    passed = valid if unknown_expected else valid and actual == expected
                     ok += 1 if passed else 0
                     error_code = (
                         "0"
